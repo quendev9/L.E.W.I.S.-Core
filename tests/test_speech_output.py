@@ -175,3 +175,90 @@ class SpeechOutputTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class FakeKokoro:
+    """Mock Kokoro ONNX for testing."""
+    def __init__(self, sample_rate=24000, fail=False, voices=None):
+        self.sample_rate = sample_rate
+        self.fail = fail
+        self.created = []
+        self.voices = voices or {"bm_lewis": None}
+
+    def create(self, text, voice=None, speed=None, lang=None):
+        if self.fail:
+            raise RuntimeError("kokoro model failure")
+        self.created.append((text, voice, speed, lang))
+        import numpy as np
+        return np.zeros(int(self.sample_rate * 0.1), dtype=np.float32), self.sample_rate
+
+    async def create_stream(self, text, voice=None, speed=None, lang=None, **kwargs):
+        """Async generator mock for Kokoro create_stream()."""
+        if self.fail:
+            raise RuntimeError("kokoro model failure")
+        self.created.append((text, voice, speed, lang))
+        import numpy as np
+        chunk = np.zeros(int(self.sample_rate * 0.1), dtype=np.float32)
+        yield (chunk, self.sample_rate)
+
+
+class KokoroSpeechOutputTests(unittest.TestCase):
+    def setUp(self):
+        self.fake_kokoro = FakeKokoro()
+        patcher = patch.object(speech_output, "_get_kokoro", return_value=self.fake_kokoro)
+        patcher.start()
+        speech_output._KOKORO = None
+
+    def tearDown(self):
+        patch.stopall()
+
+    def test_kokoro_uses_defaults_when_engine_selected(self):
+        playback_started = Mock()
+        with patch.object(speech_output, "_speak_local") as local:
+            local.return_value = True
+            result = speech_output.speak(
+                "Hello LEWIS.", engine="kokoro", on_playback_start=playback_started
+            )
+        self.assertTrue(result)
+        self.assertEqual(len(self.fake_kokoro.created), 1)
+        text, voice, speed, lang = self.fake_kokoro.created[0]
+        self.assertEqual(text, "Hello LEWIS.")
+        self.assertEqual(voice, "bm_lewis")
+        self.assertEqual(speed, 1.10)
+        self.assertEqual(lang, "en-gb")
+        playback_started.assert_called_once()
+
+    def test_kokoro_uses_configured_voice_language_speed(self):
+        with patch.object(speech_output, "_speak_local") as local:
+            local.return_value = True
+            speech_output.speak(
+                "Hello.", engine="kokoro", voice_id="bf_emma", language="en-au", speed=1.25
+            )
+        self.assertEqual(len(self.fake_kokoro.created), 1)
+        _, voice, speed, lang = self.fake_kokoro.created[0]
+        self.assertEqual(voice, "bf_emma")
+        self.assertEqual(speed, 1.25)
+        self.assertEqual(lang, "en-au")
+
+    def test_pyttsx3_used_when_engine_is_pyttsx3(self):
+        with patch.object(speech_output, "_speak_local") as local:
+            local.return_value = True
+            speech_output.speak("Hello.", engine="pyttsx3")
+            local.assert_called_once()
+
+    def test_cancellation_before_generation(self):
+        cancel_event = threading.Event()
+        cancel_event.set()
+        result = speech_output.speak("Hello.", engine="kokoro", cancel_event=cancel_event)
+        self.assertFalse(result)
+        self.assertEqual(len(self.fake_kokoro.created), 0)
+
+    def test_long_response_is_chunked(self):
+        long_text = ". ".join([f"Sentence number {i}." for i in range(12)])
+        with patch.object(speech_output, "_speak_local") as local:
+            local.return_value = True
+            speech_output.speak(long_text, engine="kokoro")
+        self.assertGreater(len(self.fake_kokoro.created), 1)
+        self.assertTrue(all(
+            len(chunk[0]) <= speech_output._KOKORO_MAX_CHARS + 1
+            for chunk in self.fake_kokoro.created
+        ))

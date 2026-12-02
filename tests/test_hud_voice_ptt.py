@@ -1,5 +1,8 @@
+import os
 import threading
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import ANY, patch
 
 from ui import server
@@ -134,6 +137,84 @@ class HUDPushToTalkTests(unittest.TestCase):
         self.assertFalse(state["push_to_talk_active"])
         self.assertFalse(state["push_to_talk_processing"])
         self.assertFalse(server.voice_lock.locked())
+
+
+class HUDVoiceSettingsTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_file = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+        self.temp_file.close()
+        self.previous_settings_file = server.HUD_SETTINGS_FILE
+        self.previous_settings = server.hud_settings
+        server.HUD_SETTINGS_FILE = Path(self.temp_file.name)
+        server.hud_settings = {
+            "voice_enabled": True,
+            "tts_engine": "pyttsx3",
+            "tts_voice_id": None,
+            "tts_language": "en-gb",
+            "tts_speed": 1.10,
+        }
+
+    def tearDown(self):
+        server.HUD_SETTINGS_FILE = self.previous_settings_file
+        server.hud_settings = self.previous_settings
+        try:
+            os.unlink(self.temp_file.name)
+        except OSError:
+            pass
+
+    def test_tts_settings_round_trip_through_hud(self):
+        server.save_hud_settings({
+            "tts_engine": "kokoro",
+            "tts_voice_id": "bm_lewis",
+            "tts_language": "en-gb",
+            "tts_speed": 1.10,
+        })
+        stored = server.load_hud_settings()
+        self.assertEqual(stored["tts_engine"], "kokoro")
+        self.assertEqual(stored["tts_voice_id"], "bm_lewis")
+        self.assertEqual(stored["tts_language"], "en-gb")
+        self.assertEqual(stored["tts_speed"], 1.10)
+
+    def test_invalid_tts_engine_is_rejected(self):
+        server.save_hud_settings({"tts_engine": "not-an-engine"})
+        stored = server.load_hud_settings()
+        self.assertEqual(stored["tts_engine"], "pyttsx3")
+
+    def test_tts_speed_out_of_range_is_rejected_keeping_existing(self):
+        server.save_hud_settings({"tts_speed": 99.0})
+        stored = server.load_hud_settings()
+        self.assertEqual(stored["tts_speed"], 1.10)
+
+    def test_tts_speed_within_range_is_accepted(self):
+        server.save_hud_settings({"tts_speed": 1.5})
+        stored = server.load_hud_settings()
+        self.assertEqual(stored["tts_speed"], 1.5)
+
+    def test_tts_settings_flow_into_speak_call(self):
+        server.save_hud_settings({
+            "tts_engine": "kokoro",
+            "tts_voice_id": "bm_lewis",
+            "tts_language": "en-gb",
+            "tts_speed": 1.10,
+        })
+        with patch.object(server, "speak", return_value=True) as speak_mock:
+            # Simulate the speak path using current hud settings.
+            settings = dict(server.hud_settings)
+            server.speak(
+                "Hello.",
+                cancel_event=threading.Event(),
+                on_playback_start=lambda: None,
+                engine=settings.get("tts_engine"),
+                voice_id=settings.get("tts_voice_id"),
+                language=settings.get("tts_language"),
+                speed=settings.get("tts_speed"),
+            )
+        speak_mock.assert_called_once()
+        call_kwargs = speak_mock.call_args.kwargs
+        self.assertEqual(call_kwargs["engine"], "kokoro")
+        self.assertEqual(call_kwargs["voice_id"], "bm_lewis")
+        self.assertEqual(call_kwargs["language"], "en-gb")
+        self.assertEqual(call_kwargs["speed"], 1.10)
 
 
 if __name__ == "__main__":

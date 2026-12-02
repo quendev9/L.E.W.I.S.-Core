@@ -313,6 +313,52 @@ class HUDWorkspaceAPITests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("error", payload)
 
+    def test_settings_get_returns_persisted_settings(self):
+        # Save some settings first
+        self._post("/api/hud/settings", {"tts_engine": "pyttsx3", "tts_voice_id": None, "tts_language": "en-gb", "tts_speed": 1.10})
+        status, payload = self._get("/api/hud/settings")
+        self.assertEqual(status, 200)
+        self.assertIn("settings", payload)
+        self.assertEqual(payload["settings"]["tts_engine"], "pyttsx3")
+        self.assertEqual(payload["settings"]["tts_language"], "en-gb")
+        self.assertEqual(payload["settings"]["tts_speed"], 1.10)
+
+    def test_settings_save_persists_changes(self):
+        # Save new settings
+        status, payload = self._post(
+            "/api/hud/settings",
+            {"tts_engine": "kokoro", "tts_voice_id": "bm_lewis", "tts_language": "en-gb", "tts_speed": 1.10},
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("settings", payload)
+        self.assertEqual(payload["settings"]["tts_engine"], "kokoro")
+        self.assertEqual(payload["settings"]["tts_voice_id"], "bm_lewis")
+
+    def test_settings_reload_after_save(self):
+        self._post("/api/hud/settings", {"tts_engine": "pyttsx3", "tts_voice_id": None, "tts_language": "en-gb", "tts_speed": 1.10})
+        status, payload = self._get("/api/hud/settings")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["settings"]["tts_engine"], "pyttsx3")
+
+    def test_settings_unknown_route_returns_404(self):
+        status, payload = self._get("/api/hud/settings/unknown")
+        self.assertEqual(status, 404)
+        self.assertIn("error", payload)
+
+    def test_voice_and_tts_settings_survive_save_and_reload(self):
+        # Save tts settings
+        self._post(
+            "/api/hud/settings",
+            {"tts_engine": "kokoro", "tts_voice_id": "bm_lewis", "tts_language": "en-gb", "tts_speed": 1.10},
+        )
+        # Verify reload
+        status, payload = self._get("/api/hud/settings")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["settings"]["tts_engine"], "kokoro")
+        self.assertEqual(payload["settings"]["tts_voice_id"], "bm_lewis")
+        self.assertEqual(payload["settings"]["tts_language"], "en-gb")
+        self.assertEqual(payload["settings"]["tts_speed"], 1.10)
+
 
 if __name__ == "__main__":
     unittest.main()

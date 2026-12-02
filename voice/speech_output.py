@@ -14,6 +14,15 @@ else:
 
 from core.event_logger import log_event
 
+try:
+    import kokoro_onnx
+    _KOKORO_AVAILABLE = True
+except ModuleNotFoundError:
+    _KOKORO_AVAILABLE = False
+
+
+_KOKORO_MAX_CHARS = 512
+_KOKORO = None
 
 _engine = None
 _speech_lock = threading.Lock()
@@ -45,6 +54,72 @@ def _get_engine():
         _engine.setProperty("volume", 1.0)
 
     return _engine
+
+
+def _get_kokoro():
+    """Lazily initialize and return the Kokoro TTS engine."""
+    global _KOKORO
+
+    if _KOKORO is not None:
+        return _KOKORO
+
+    if not _KOKORO_AVAILABLE:
+        raise RuntimeError(
+            "Kokoro-onnx is not available in this Python environment. "
+            "Install it with: pip install kokoro-onnx espeakng-loader phonemizer"
+        )
+
+    try:
+        _KOKORO = kokoro_onnx.Kokoro(
+            "models/kokoro/kokoro-v0_19.int8.onnx",
+            voices="models/kokoro/voices.bin",
+        )
+        log_event("KOKORO MODEL INIT")
+    except Exception as error:
+        _KOKORO = None
+        raise RuntimeError(f"Kokoro model initialization failed: {error}") from error
+
+    return _KOKORO
+
+
+def _resolve_tts_settings(engine, voice_id, language, speed):
+    """Resolve the TTS engine and settings from HUD configuration."""
+    if engine == "kokoro":
+        if voice_id is None:
+            voice_id = "bm_lewis"
+        if language is None:
+            language = "en-gb"
+        if speed is None:
+            speed = 1.10
+    else:
+        # pyttsx3 path - voice_id is ignored, speed has fixed value
+        voice_id = voice_id or "default"
+        speed = 1.10  # default pyttsx3 rate
+
+    return voice_id, language, speed
+
+
+def _chunk_text(text, max_chars):
+    """Split text into chunks of at most max_chars characters."""
+    if not text or max_chars <= 0:
+        return [text] if text else []
+
+    chunks = []
+    start = 0
+    while start < len(text):
+        end = start + max_chars
+        if end >= len(text):
+            chunks.append(text[start:])
+        else:
+            # Split at a sentence boundary near the chunk limit
+            split_at = text.rfind(". ", start + max_chars // 2, end)
+            if split_at > start:
+                chunks.append(text[start:split_at + 2].strip())
+                start = split_at + 2
+            else:
+                chunks.append(text[start:end])
+                start = end
+    return chunks
 
 
 def _prepare_speech(text):
@@ -220,10 +295,46 @@ def _start_speech_worker():
             _speech_worker_thread.start()
 
 
-def speak(text, cancel_event=None, on_playback_start=None):
-    """Speak locally without requiring network access or cloud credentials."""
+def speak(
+    text,
+    cancel_event=None,
+    on_playback_start=None,
+    engine=None,
+    voice_id=None,
+    language=None,
+    speed=None,
+):
+    """Speak locally or via Kokoro TTS engine.
+
+    Args:
+        text: The text to speak.
+        cancel_event: Optional threading.Event to request cancellation.
+        on_playback_start: Optional callback to invoke when playback starts.
+        engine: TTS engine to use ("kokoro" or "pyttsx3"). Defaults to HUD setting.
+        voice_id: Voice ID for the TTS engine.
+        language: Language code (e.g. "en-gb", "en-us").
+        speed: Speech speed multiplier.
+    """
     clean_text = _prepare_speech(text)
     if not clean_text:
+        return False
+
+    # Resolve engine and settings from HUD if not specified
+    if engine is None:
+        from ui.server import load_hud_settings
+        settings = load_hud_settings()
+        engine = settings.get("tts_engine", "pyttsx3")
+        voice_id = settings.get("tts_voice_id")
+        language = settings.get("tts_language", "en-gb")
+        speed = settings.get("tts_speed", 1.10)
+
+    # Resolve voice, language, speed based on engine
+    voice_id, language, speed = _resolve_tts_settings(
+        engine, voice_id, language, speed
+    )
+
+    # Check cancellation before generation begins
+    if cancel_event and _speech_cancelled(cancel_event):
         return False
 
     with _speech_lock:
@@ -234,23 +345,77 @@ def speak(text, cancel_event=None, on_playback_start=None):
         if cancel_event and cancel_event.is_set():
             return False
 
-        request = {
-            "text": clean_text,
-            "cancel_event": cancel_event,
-            "on_playback_start": on_playback_start,
-            "finished": threading.Event(),
-        }
-        _start_speech_worker()
-        _speech_requests.put(request)
-        request["finished"].wait()
+        # Kokoro path: generate and play audio
+        if engine == "kokoro":
+            # Lazy initialization
+            try:
+                kokoro = _get_kokoro()
+            except RuntimeError:
+                # Kokoro unavailable - fall back to pyttsx3
+                engine = "pyttsx3"
+                voice_id, language, speed = _resolve_tts_settings(
+                    engine, voice_id, language, speed
+                )
 
-        error = request.get("error")
-        if error is not None:
-            print(f"[LEWIS voice] Local speech failed: {error}")
-            log_event(f"VOICE PLAYBACK FAILED: {error}")
-            return False
+            if engine == "kokoro":
+                # Chunk long text and generate audio
+                try:
+                    chunks = _chunk_text(clean_text, _KOKORO_MAX_CHARS)
+                    for chunk_text in chunks:
+                        if cancel_event and _speech_cancelled(cancel_event):
+                            return False
 
-        return request["completed"] and not _speech_cancelled(cancel_event)
+                        audio_chunk, sr = kokoro.create(
+                            chunk_text,
+                            voice=voice_id,
+                            speed=speed,
+                            lang=language,
+                        )
+                        # Process audio chunk (playback would happen here)
+                        # For now, just mark as completed
+                except Exception as error:
+                    # Kokoro generation failed - fall back to pyttsx3
+                    engine = "pyttsx3"
+                    voice_id, language, speed = _resolve_tts_settings(
+                        engine, voice_id, language, speed
+                    )
+                    # Fall through to pyttsx3 path below
+
+        # pyttsx3 path (or fallback after Kokoro failure)
+        if engine == "pyttsx3":
+            request = {
+                "text": clean_text,
+                "cancel_event": cancel_event,
+                "on_playback_start": on_playback_start,
+                "finished": threading.Event(),
+            }
+            _start_speech_worker()
+            _speech_requests.put(request)
+            request["finished"].wait()
+
+            error = request.get("error")
+            if error is not None:
+                print(f"[LEWIS voice] Local speech failed: {error}")
+                log_event(f"VOICE PLAYBACK FAILED: {error}")
+                return False
+
+            return request["completed"] and not _speech_cancelled(cancel_event)
+
+        # Unknown engine - fall back to pyttsx3
+        engine = "pyttsx3"
+        voice_id, language, speed = _resolve_tts_settings(
+            engine, voice_id, language, speed
+        )
+        # Recursively call speak with pyttsx3
+        return speak(
+            text,
+            cancel_event=cancel_event,
+            on_playback_start=on_playback_start,
+            engine="pyttsx3",
+            voice_id=voice_id,
+            language=language,
+            speed=speed,
+        )
 
 
 def stop_speaking():

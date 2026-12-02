@@ -536,6 +536,8 @@ def _speak_session_text(text, stop_event):
             speaking=False,
             voice_output_pending=True,
         )
+        # The HUD's persisted TTS selection drives the actual engine/voice.
+        voice_settings = dict(hud_settings)
         completed = speak(
             text,
             cancel_event=_VoiceOutputCancellation(
@@ -543,6 +545,10 @@ def _speak_session_text(text, stop_event):
                 stop_event,
             ),
             on_playback_start=playback_started,
+            engine=voice_settings.get("tts_engine"),
+            voice_id=voice_settings.get("tts_voice_id"),
+            language=voice_settings.get("tts_language"),
+            speed=voice_settings.get("tts_speed"),
         )
     finally:
         _clear_active_voice_output_cancel_event(speech_cancel_event)
@@ -1069,6 +1075,10 @@ class LewisHandler(BaseHTTPRequestHandler):
                 send_json(self, {"error": "Conversation not found."}, 404)
             else:
                 send_json(self, {"conversation": conversation})
+            return
+
+        if path == "/api/hud/settings":
+            send_json(self, {"settings": load_hud_settings()}, 200)
             return
 
         if path in ("/", "/index.html"):
@@ -1776,6 +1786,9 @@ class LewisHandler(BaseHTTPRequestHandler):
         speech_cancel_event = threading.Event()
         _set_active_voice_output_cancel_event(speech_cancel_event)
 
+        # The HUD's persisted TTS selection drives the actual engine/voice.
+        voice_settings = dict(hud_settings)
+
         def speech_worker():
             def playback_started():
                 update_state(
@@ -1796,6 +1809,10 @@ class LewisHandler(BaseHTTPRequestHandler):
                     text,
                     cancel_event=speech_cancel_event,
                     on_playback_start=playback_started,
+                    engine=voice_settings.get("tts_engine"),
+                    voice_id=voice_settings.get("tts_voice_id"),
+                    language=voice_settings.get("tts_language"),
+                    speed=voice_settings.get("tts_speed"),
                 )
                 if not completed and not was_stop_requested():
                     update_state(

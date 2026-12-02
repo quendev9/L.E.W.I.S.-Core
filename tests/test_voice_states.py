@@ -86,7 +86,15 @@ class VoiceStateTests(unittest.TestCase):
         self.assertFalse(state_after_failure["processing"])
 
     def test_speaking_begins_only_after_playback_starts(self):
-        def fake_speak(text, cancel_event=None, on_playback_start=None):
+        def fake_speak(
+            text,
+            cancel_event=None,
+            on_playback_start=None,
+            engine=None,
+            voice_id=None,
+            language=None,
+            speed=None,
+        ):
             self.assertEqual(
                 self.server.get_state_snapshot()["activity"],
                 "PROCESSING",
