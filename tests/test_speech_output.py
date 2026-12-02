@@ -1,8 +1,11 @@
 import threading
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from voice import speech_output
+
+_ORIGINAL_GET_KOKORO = speech_output._get_kokoro
 
 
 class FakeSpeechEngine:
@@ -99,7 +102,9 @@ class SpeechOutputTests(unittest.TestCase):
         with (
             patch.object(speech_output, "_speak_local", return_value=True) as speak_local,
         ):
-            self.assertTrue(speech_output.speak("A bold response."))
+            self.assertTrue(
+                speech_output.speak("A bold response.", engine="pyttsx3")
+            )
 
         speak_local.assert_called_once()
 
@@ -113,7 +118,7 @@ class SpeechOutputTests(unittest.TestCase):
             patch.object(speech_output, "log_event") as log_event,
             patch("builtins.print") as print_error,
         ):
-            self.assertFalse(speech_output.speak("A response."))
+            self.assertFalse(speech_output.speak("A response.", engine="pyttsx3"))
 
         self.assertIn("No Windows speech voice is available.", str(print_error.call_args))
         self.assertIn("No Windows speech voice is available.", str(log_event.call_args))
@@ -127,7 +132,7 @@ class SpeechOutputTests(unittest.TestCase):
             return True
 
         def call_speak():
-            results.append(speech_output.speak("A response."))
+            results.append(speech_output.speak("A response.", engine="pyttsx3"))
 
         with patch.object(speech_output, "_speak_local", side_effect=fake_speak):
             callers = [
@@ -206,18 +211,37 @@ class KokoroSpeechOutputTests(unittest.TestCase):
         self.fake_kokoro = FakeKokoro()
         patcher = patch.object(speech_output, "_get_kokoro", return_value=self.fake_kokoro)
         patcher.start()
+        self.sounddevice = patch.object(speech_output, "sd").start()
+        self.sounddevice.get_stream.return_value = SimpleNamespace(active=False)
         speech_output._KOKORO = None
 
     def tearDown(self):
         patch.stopall()
 
+    def test_kokoro_initialization_uses_project_model_paths(self):
+        speech_output._KOKORO = None
+        with (
+            patch.object(speech_output.kokoro_onnx, "Kokoro") as kokoro_class,
+            patch.object(speech_output, "log_event"),
+        ):
+            instance = _ORIGINAL_GET_KOKORO()
+
+        model_path, = kokoro_class.call_args.args
+        self.assertEqual(
+            model_path,
+            str(speech_output._PROJECT_ROOT / "models" / "kokoro" / "kokoro-v0_19.int8.onnx"),
+        )
+        self.assertEqual(
+            kokoro_class.call_args.kwargs["voices_path"],
+            str(speech_output._PROJECT_ROOT / "models" / "kokoro" / "voices.bin"),
+        )
+        self.assertIs(instance, kokoro_class.return_value)
+
     def test_kokoro_uses_defaults_when_engine_selected(self):
         playback_started = Mock()
-        with patch.object(speech_output, "_speak_local") as local:
-            local.return_value = True
-            result = speech_output.speak(
-                "Hello LEWIS.", engine="kokoro", on_playback_start=playback_started
-            )
+        result = speech_output.speak(
+            "Hello LEWIS.", engine="kokoro", on_playback_start=playback_started
+        )
         self.assertTrue(result)
         self.assertEqual(len(self.fake_kokoro.created), 1)
         text, voice, speed, lang = self.fake_kokoro.created[0]
@@ -226,13 +250,16 @@ class KokoroSpeechOutputTests(unittest.TestCase):
         self.assertEqual(speed, 1.10)
         self.assertEqual(lang, "en-gb")
         playback_started.assert_called_once()
+        self.sounddevice.play.assert_called_once()
+        self.assertEqual(
+            self.sounddevice.play.call_args.kwargs["samplerate"],
+            self.fake_kokoro.sample_rate,
+        )
 
     def test_kokoro_uses_configured_voice_language_speed(self):
-        with patch.object(speech_output, "_speak_local") as local:
-            local.return_value = True
-            speech_output.speak(
-                "Hello.", engine="kokoro", voice_id="bf_emma", language="en-au", speed=1.25
-            )
+        speech_output.speak(
+            "Hello.", engine="kokoro", voice_id="bf_emma", language="en-au", speed=1.25
+        )
         self.assertEqual(len(self.fake_kokoro.created), 1)
         _, voice, speed, lang = self.fake_kokoro.created[0]
         self.assertEqual(voice, "bf_emma")
@@ -253,7 +280,10 @@ class KokoroSpeechOutputTests(unittest.TestCase):
         self.assertEqual(len(self.fake_kokoro.created), 0)
 
     def test_long_response_is_chunked(self):
-        long_text = ". ".join([f"Sentence number {i}." for i in range(12)])
+        long_text = ". ".join(
+            f"Sentence number {i} has enough words to exercise the Kokoro chunking limit"
+            for i in range(12)
+        )
         with patch.object(speech_output, "_speak_local") as local:
             local.return_value = True
             speech_output.speak(long_text, engine="kokoro")
@@ -262,3 +292,32 @@ class KokoroSpeechOutputTests(unittest.TestCase):
             len(chunk[0]) <= speech_output._KOKORO_MAX_CHARS + 1
             for chunk in self.fake_kokoro.created
         ))
+
+    def test_kokoro_playback_failure_logs_and_uses_local_fallback(self):
+        self.sounddevice.play.side_effect = RuntimeError("No output device")
+        with (
+            patch.object(speech_output, "_speak_local", return_value=True) as local,
+            patch.object(speech_output, "log_event") as log_event,
+        ):
+            result = speech_output.speak("Hello.", engine="kokoro")
+
+        self.assertTrue(result)
+        local.assert_called_once()
+        self.assertTrue(any(
+            "KOKORO FAILED, FALLING BACK TO PYTTSX3" in str(call)
+            for call in log_event.call_args_list
+        ))
+
+    def test_cancellation_during_kokoro_playback_stops_audio(self):
+        cancel_event = threading.Event()
+        self.sounddevice.get_stream.return_value = SimpleNamespace(active=True)
+        with patch.object(speech_output, "log_event"):
+            result = speech_output.speak(
+                "Hello.",
+                engine="kokoro",
+                cancel_event=cancel_event,
+                on_playback_start=cancel_event.set,
+            )
+
+        self.assertFalse(result)
+        self.sounddevice.stop.assert_called_once()

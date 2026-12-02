@@ -1,15 +1,10 @@
 import subprocess
 import sys
+from pathlib import Path
 
+project_root = Path(__file__).resolve().parent
 result = subprocess.run(
-    [sys.executable, "-m", "pytest", "tests/test_speech_output.py", "-v", "--tb=short"],
-    cwd="c:/Users/Queen Sieanne Calix/Desktop/PROJECT-ATLAS/L.E.W.I.S.-Core",
-    capture_output=True,
-    text=True,
+    [sys.executable, "-m", "unittest", "tests.test_speech_output", "-v"],
+    cwd=project_root,
 )
-
-print("STDOUT:")
-print(result.stdout)
-print("STDERR:")
-print(result.stderr)
-print("Return code:", result.returncode)
+sys.exit(result.returncode)

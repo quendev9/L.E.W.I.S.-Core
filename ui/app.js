@@ -404,6 +404,9 @@ function setConversationState(state) {
         conversationState.dataset.state = String(state).toLowerCase();
     }
 
+    if (String(state).toUpperCase() === "ERROR") {
+        setOrbState("error");
+    }
     setText("conversationStatus", String(state).toUpperCase());
 }
 
@@ -441,6 +444,253 @@ const ORB_STATE_LABELS = Object.freeze({
     "tool-execution": "EXECUTING"
 });
 
+const BLACK_HOLE_PIXEL_SIZE = 4;
+
+function createBlackHoleRenderer() {
+    const canvas = coreOrb?.querySelector(".black-hole-canvas");
+    const fallback = {
+        setState() {},
+        setMotionEnabled() {}
+    };
+
+    let display = null;
+    try {
+        display = canvas?.getContext("2d", { alpha: true }) || null;
+    } catch (error) {
+        console.warn("LEWIS BLACK HOLE CANVAS ERROR:", error);
+    }
+
+    if (!canvas || !display) {
+        coreOrb?.classList.add("black-hole-fallback-active");
+        return fallback;
+    }
+
+    const buffer = document.createElement("canvas");
+    let context = null;
+    try {
+        context = buffer.getContext("2d", { alpha: true });
+    } catch (error) {
+        console.warn("LEWIS BLACK HOLE BUFFER ERROR:", error);
+    }
+    if (!context) {
+        coreOrb.classList.add("black-hole-fallback-active");
+        return fallback;
+    }
+
+    const states = {
+        idle: { speed: 0.12, light: 0.48 },
+        listening: { speed: 0.34, light: 0.62 },
+        thinking: { speed: 0.82, light: 0.72 },
+        speaking: { speed: 0.28, light: 0.7 },
+        interrupting: { speed: 0.1, light: 0.44 },
+        "tool-execution": { speed: 0.72, light: 0.66 },
+        error: { speed: 0.07, light: 0.36 }
+    };
+    const particles = Array.from({ length: 42 }, (_, index) => ({
+        angle: (index / 42) * Math.PI * 2,
+        radius: 0.48 + ((index * 17) % 46) / 100,
+        speed: 0.16 + ((index * 11) % 31) / 100,
+        size: index % 6 === 0 ? 2 : 1,
+        brightness: 0.24 + ((index * 13) % 36) / 100
+    }));
+    const stars = Array.from({ length: 25 }, (_, index) => ({
+        x: ((index * 67 + 29) % 101) / 100,
+        y: ((index * 43 + 17) % 97) / 96,
+        brightness: 0.08 + ((index * 7) % 17) / 100
+    }));
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    let state = "idle";
+    let motionEnabled = true;
+    let width = 0;
+    let height = 0;
+    let displayWidth = 0;
+    let displayHeight = 0;
+    let previousFrame = 0;
+    let elapsed = 0;
+    let frameId = 0;
+    let resizeObserver = null;
+
+    function resize() {
+        const bounds = canvas.getBoundingClientRect();
+        const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+        width = Math.max(1, Math.ceil(bounds.width / BLACK_HOLE_PIXEL_SIZE));
+        height = Math.max(1, Math.ceil(bounds.height / BLACK_HOLE_PIXEL_SIZE));
+        displayWidth = Math.max(1, Math.round(bounds.width * pixelRatio));
+        displayHeight = Math.max(1, Math.round(bounds.height * pixelRatio));
+        buffer.width = width;
+        buffer.height = height;
+        canvas.width = displayWidth;
+        canvas.height = displayHeight;
+        display.imageSmoothingEnabled = false;
+        redraw();
+    }
+
+    function drawDisk(radiusX, radiusY, brightness, lower) {
+        context.save();
+        context.rotate(-0.1);
+        context.beginPath();
+        context.ellipse(
+            0,
+            0,
+            radiusX,
+            radiusY,
+            0,
+            lower ? 0 : Math.PI,
+            lower ? Math.PI : Math.PI * 2
+        );
+        context.strokeStyle = `rgba(224,231,235,${brightness})`;
+        context.lineWidth = Math.max(2, radiusY * 0.22);
+        context.stroke();
+
+        context.beginPath();
+        context.ellipse(
+            0,
+            0,
+            radiusX * 0.84,
+            radiusY * 0.78,
+            0,
+            lower ? 0 : Math.PI,
+            lower ? Math.PI : Math.PI * 2
+        );
+        context.strokeStyle = `rgba(247,249,250,${brightness * 0.7})`;
+        context.lineWidth = Math.max(1, radiusY * 0.07);
+        context.stroke();
+        context.restore();
+    }
+
+    function draw(timestamp) {
+        frameId = 0;
+        if (!width || !height || !coreOrb?.isConnected) return;
+
+        if (previousFrame) {
+            elapsed += Math.min((timestamp - previousFrame) / 1000, 0.05);
+        }
+        previousFrame = timestamp;
+        context.clearRect(0, 0, width, height);
+        context.save();
+        context.translate(Math.round(width / 2), Math.round(height / 2));
+
+        const scale = Math.min(width, height);
+        const settings = states[state] || states.idle;
+        const holeRadius = Math.max(3, scale * 0.17);
+        const diskRadiusX = scale * 0.45;
+        const diskRadiusY = scale * 0.15;
+
+        for (const star of stars) {
+            const x = Math.round((star.x - 0.5) * width);
+            const y = Math.round((star.y - 0.5) * height);
+            context.fillStyle = `rgba(224,231,235,${star.brightness})`;
+            context.fillRect(x, y, 1, 1);
+        }
+
+        context.beginPath();
+        context.ellipse(
+            0,
+            0,
+            holeRadius * 1.68,
+            holeRadius * 1.68,
+            0,
+            0,
+            Math.PI * 2
+        );
+        context.strokeStyle = `rgba(223,231,235,${settings.light * 0.32})`;
+        context.lineWidth = Math.max(1, scale * 0.012);
+        context.stroke();
+
+        drawDisk(diskRadiusX, diskRadiusY, settings.light * 0.52, false);
+
+        for (const particle of particles) {
+            const angle =
+                particle.angle + elapsed * particle.speed * settings.speed;
+            const inward =
+                state === "thinking" || state === "tool-execution";
+            const cycle =
+                (elapsed * 0.05 + particle.angle / (Math.PI * 2)) % 1;
+            const orbit = particle.radius * (inward ? 1 - cycle * 0.22 : 1);
+            const x = Math.round(
+                Math.cos(angle) * diskRadiusX * orbit
+            );
+            const y = Math.round(
+                Math.sin(angle) * diskRadiusY * orbit
+            );
+            if (y < 0) {
+                context.fillStyle =
+                    `rgba(244,247,249,${particle.brightness * settings.light + 0.16})`;
+                context.fillRect(x, y, particle.size, particle.size);
+            }
+        }
+
+        context.beginPath();
+        context.arc(0, 0, holeRadius, 0, Math.PI * 2);
+        context.fillStyle = "#010203";
+        context.fill();
+
+        context.beginPath();
+        context.arc(0, 0, holeRadius + 1, 0, Math.PI * 2);
+        context.strokeStyle = `rgba(240,245,248,${settings.light * 0.45})`;
+        context.lineWidth = 1;
+        context.stroke();
+
+        drawDisk(diskRadiusX, diskRadiusY, settings.light, true);
+        context.restore();
+
+        display.clearRect(0, 0, displayWidth, displayHeight);
+        display.drawImage(
+            buffer,
+            0,
+            0,
+            width,
+            height,
+            0,
+            0,
+            displayWidth,
+            displayHeight
+        );
+
+        if (
+            motionEnabled &&
+            !reducedMotion.matches &&
+            !document.hidden &&
+            coreOrb.isConnected
+        ) {
+            frameId = window.requestAnimationFrame(draw);
+        }
+    }
+
+    function redraw() {
+        if (frameId) window.cancelAnimationFrame(frameId);
+        frameId = 0;
+        previousFrame = 0;
+        draw(0);
+    }
+
+    if ("ResizeObserver" in window) {
+        resizeObserver = new ResizeObserver(resize);
+        resizeObserver.observe(canvas);
+    } else {
+        window.addEventListener("resize", resize);
+    }
+    document.addEventListener("visibilitychange", redraw);
+    reducedMotion.addEventListener?.("change", redraw);
+    window.addEventListener("pagehide", () => {
+        if (frameId) window.cancelAnimationFrame(frameId);
+        resizeObserver?.disconnect();
+    }, { once: true });
+    resize();
+
+    return {
+        setState(nextState) {
+            state = states[nextState] ? nextState : "idle";
+            redraw();
+        },
+        setMotionEnabled(enabled) {
+            motionEnabled = enabled;
+            redraw();
+        }
+    };
+}
+
+const blackHoleRenderer = createBlackHoleRenderer();
 
 function setOrbState(state) {
     if (!coreOrb) return;
@@ -453,10 +703,15 @@ function setOrbState(state) {
         : "idle";
 
     coreOrb.dataset.state = activeState;
+    const statusLabel = coreOrb.querySelector(".orb-caption");
+    if (statusLabel) {
+        statusLabel.textContent = ORB_STATE_LABELS[activeState];
+    }
     coreOrb.style.setProperty(
         "--orb-status",
         ORB_STATE_LABELS[activeState] || "STANDBY"
     );
+    blackHoleRenderer.setState(activeState);
 
     coreOrb.setAttribute(
         "aria-label",
@@ -4019,6 +4274,7 @@ function applyHudPreferences() {
         "orb-motion-disabled",
         !hudPreferences.orbMotion
     );
+    blackHoleRenderer.setMotionEnabled(hudPreferences.orbMotion);
 }
 
 async function playInterfaceSoundPreview() {

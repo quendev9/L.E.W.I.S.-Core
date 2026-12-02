@@ -40,10 +40,10 @@ Runtime (Python 3.13, Windows, CPU — no CUDA required):
 | espeakng-loader | 0.2.4 | espeak-NG text phonemes for Kokoro (Windows wheel) |
 | phonemizer | 3.6.0 | G2P used by kokoro-onnx |
 | joblib, attrs, dlinfo, cloudpickle | - | phonemizer dependencies |
-| onnxruntime | 1.31.0 | already present; reused, CPU execution |
-| numpy | 2.5.4 | already present; reused |
-| sounddevice | 0.5.6 | already present; reused for audio playback |
-| pyttsx3 | 2.99 | already present; preserved as fallback |
+| onnxruntime | 1.32.0 | CPU execution |
+| numpy | 2.5.5 | audio buffer support |
+| sounddevice | 0.5.6 | Kokoro playback and microphone capture |
+| pyttsx3 | 2.99 | local speech fallback |
 
 No PyTorch, no CUDA, and no `soundfile` are required. The install is additive — no
 existing dependency is downgraded or replaced.
@@ -53,11 +53,12 @@ existing dependency is downgraded or replaced.
 From the project root (`L.E.W.I.S.-Core`), with the virtual environment activated:
 
 ```
-.\.venv\Scripts\python.exe -m pip install kokoro-onnx espeakng-loader phonemizer joblib attrs dlinfo cloudpickle
+.\.venv\Scripts\python.exe -m pip install kokoro-onnx espeakng-loader phonemizer sounddevice pyttsx3
 ```
 
-This installs Kokoro and its lightweight CPU dependencies. `numpy` and
-`onnxruntime` are already installed and are reused.
+This installs Kokoro, audio playback, and the local-voice fallback. Pip resolves
+the lightweight Kokoro and Windows speech dependencies. Existing compatible
+`numpy` and `onnxruntime` installations are reused.
 
 ## Model download requirements
 
@@ -65,7 +66,7 @@ Kokoro does not ship with model files. Download the Kokoro v0.19 ONNX model and
 voice bundle (espeak-ng G2P variant, which matches kokoro-onnx 0.6.1) from the
 kokoro-onnx `model-files` release:
 
-- `kokoro-v0_19.int8.onnx` (quantized, ~88 MB — fastest on this i5-6300U CPU)
+- `kokoro-v0_19.int8.onnx` (quantized, ~88 MB — recommended for CPU use)
   or `kokoro-v0_19.onnx` (f32, ~310 MB)
 - `voices.bin` (contains `bm_lewis` and the other Kokoro voices)
 
@@ -83,9 +84,9 @@ models/kokoro/voices.bin
 ```
 
 The code looks for `models/kokoro/kokoro-v0_19.int8.onnx` and
-`models/kokoro/voices.bin` relative to the project root. If either file is missing,
-Kokoro initialization raises and `speak()` falls back to `pyttsx3` (with a log
-message).
+`models/kokoro/voices.bin` relative to the project root, even when launched from
+another working directory. If either file is missing, Kokoro initialization raises
+and `speak()` falls back to `pyttsx3` (with a log message).
 
 
 
@@ -105,7 +106,7 @@ was saved but never passed to the speech engine. It now is.
 ## How fallback works
 
 - Engine selection order: `kokoro` when selected and available, otherwise `pyttsx3`.
-- If Kokoro is unavailable (not installed, missing model files, or inference fails),
+- If Kokoro is unavailable (not installed, missing model files, or inference/playback fails),
   `speak()` automatically falls back to `pyttsx3` and **logs the fallback**
   (`KOKORO FAILED, FALLING BACK TO PYTTSX3`) — it never silently switches engines.
 - `pyttsx3` is initialized once and reused across utterances (no re-init per short
@@ -116,27 +117,15 @@ was saved but never passed to the speech engine. It now is.
 
 - Check the HUD **TTS engine** setting (`kokoro` vs `pyttsx3`).
 - Log events emitted by speech_output:
-  - `KOKORO MODEL INIT: <ms>` — one-time Kokoro model load.
-  - `KOKORO FIRST AUDIO: <ms>` — time to first audio.
-  - `KOKORO DONE: generation=... playback=... chunks=...` — per-speak timings.
+  - `KOKORO MODEL INIT` — one-time Kokoro model load.
+  - `VOICE PLAYBACK STARTUP: Kokoro` — generated audio is being played.
+  - `KOKORO DONE: chunks=<n>` — all generated chunks finished playback.
   - `KOKORO FAILED, FALLING BACK TO PYTTSX3: <error>` — fallback occurred.
 - `was_stop_requested()` reports whether the last speech was interrupted.
 
-## Measured performance on this machine (Intel i5-6300U, 16 GB RAM, CPU)
-
-| Metric | Value |
-|--------|-------|
-| Kokoro model init (cold, one-time) | ~3.75 s |
-| Time to first audio (cold) | ~3.8 s (dominated by one-time model load) |
-| Short-utterance generation | tens of ms |
-| Long-text generation | ~real-time on CPU (int8) |
-| Playback | ~1:1 with audio duration |
-| Interruption latency | ≤ ~50 ms (poll interval) |
-
-Kokoro is **not** faster than the existing `pyttsx3` voice on this hardware — it
-carries a one-time ~3.75 s model load and roughly real-time CPU generation — but it
-delivers the neural `bm_lewis` British English voice. `pyttsx3` remains the faster
-fallback.
+Kokoro audio is played through the system's default output device using
+`sounddevice`. Playback can be interrupted with `stop_speaking()` or a supplied
+cancel event. Audio availability and performance depend on the local device.
 
 ## Limitations / decisions requiring approval
 
@@ -144,9 +133,9 @@ fallback.
   Kokoro must be explicitly selected in the HUD to be used.
 - `speed` is applied to Kokoro playback; the preserved `pyttsx3` path keeps its
   existing fixed rate (175) so existing pyttsx3 behavior is unchanged.
-- `bm_lewis` is confirmed present in the downloaded `voices.bin`.
-- Real audio playback was verified end-to-end through `speak()` with Kokoro and with
-  `pyttsx3` fallback.
+- On the development PC, real Kokoro model loading and `bm_lewis` / `en-gb` / `1.10`
+  audio playback were verified through `speak()`. Actual `pyttsx3` fallback playback
+  was also verified.
 - If a compatible Kokoro installation cannot be established in a target environment,
   the code-side preparation still leaves the existing working `pyttsx3` voice intact.
 
